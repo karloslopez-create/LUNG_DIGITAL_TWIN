@@ -1,0 +1,397 @@
+import serial
+import threading
+import time
+import collections
+import csv
+import os
+from datetime import datetime
+
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+
+# =============================================================================
+#  SECCIÓN 1: CONFIGURACIÓN GLOBAL
+# =============================================================================
+
+# ── Puerto serial ─────────────────────────────────────────────────────────────
+SERIAL_PORT    = "COM7"     # Cambiar según SO: "COM3" (Windows), "/dev/ttyUSB0" (Linux/Mac)
+SERIAL_BAUD    = 115200
+SERIAL_TIMEOUT = 0.05        # [s] timeout de lectura
+RECONEXION_ESPERA_S = 2.0    # [s] espera entre reintentos de reconexión (solo en modo real)
+
+# ── Modo de validación sin hardware ──────────────────────────────────────────
+#    True  → ignora el puerto serial, genera señal senoidal interna SIN LÍMITE
+#    False → usa el puerto serial real (Arduino/STM32)
+DRY_TEST_MODE = True
+
+# ── Buffers de datos (deque circular, thread-safe vía lock) ─────────────────────
+MAXLEN_BUFFER = 2000   # Historial máximo en memoria (~40 s a 50 Hz de telemetría)
+
+# ── Ventanas de visualización ────────────────────────────────────────────────
+VENTANA_TIEMPO_MUESTRAS = 500   # Muestras visibles en la Gráfica 1 (Volumen-Tiempo) (~10 s)
+VENTANA_PVLOOP_MUESTRAS = 220   # Muestras visibles en la Gráfica 2 (P-V Loop) (~1 ciclo resp.)
+VENTANA_RMSE_MUESTRAS   = 250   # Muestras usadas para el cálculo de RMSE en vivo
+
+# ── Tema visual ───────────────────────────────────────────────────────────────
+#    True  → fondo negro  (mejor en pantallas, presentaciones con sala oscura)
+#    False → fondo blanco (mejor para tesis, papers, impresión)
+MODO_OSCURO = False
+
+YLIM_VOLUMEN  = (-10.0, 650.0)   # [mL]    ajustar según VOLUME_ML_MAX del firmware
+YLIM_PRESION  = (-2.0,   45.0)   # [cmH2O]
+XLIM_PVLOOP   = (-10.0, 650.0)   # Eje X de la Gráfica 2 = mismo rango que el volumen
+
+# ── Datalogging CSV ───────────────────────────────────────────────────────────
+CSV_HABILITADO = True
+CSV_CARPETA    = "."                 # "." = misma carpeta que el script
+CSV_PREFIJO    = "hil_pulmon_datalog"
+
+# =============================================================================
+#  SECCIÓN 2: ESTADO COMPARTIDO ENTRE HILOS
+# =============================================================================
+
+lock_datos = threading.Lock()
+
+buf_t_s      = collections.deque(maxlen=MAXLEN_BUFFER)   # Tiempo [s] (convertido desde ms)
+buf_presion  = collections.deque(maxlen=MAXLEN_BUFFER)   # Presión filtrada [cmH2O]
+buf_v_calc   = collections.deque(maxlen=MAXLEN_BUFFER)   # Volumen de Referencia (Euler) [mL]
+buf_v_pot    = collections.deque(maxlen=MAXLEN_BUFFER)   # Volumen Real del Émbolo (A1 Calibrado) [mL]
+
+contador_muestras = 0   # Contador global de muestras recibidas (para flush periódico de CSV)
+
+# ── Estado del escritor CSV ───────────────────────────────────────────────────
+_csv_writer = None
+_csv_file   = None
+_csv_ruta   = None
+
+
+# =============================================================================
+#  SECCIÓN 3: DATALOGGING CSV
+# =============================================================================
+
+def init_csv():
+    """Crea el archivo CSV con cabecera. Debe llamarse antes de iniciar el hilo serial."""
+    global _csv_writer, _csv_file, _csv_ruta
+
+    if not CSV_HABILITADO:
+        return
+
+    os.makedirs(CSV_CARPETA, exist_ok=True)
+    nombre = f"{CSV_PREFIJO}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    _csv_ruta = os.path.join(CSV_CARPETA, nombre)
+
+    _csv_file = open(_csv_ruta, "w", newline="", encoding="utf-8")   # newline="" requerido en Windows
+    _csv_writer = csv.writer(_csv_file)
+
+    _csv_writer.writerow([
+        "tiempo_ms", "tiempo_s",
+        "presion_filtrada_cmH2O",
+        "volumen_referencia_mL",
+        "volumen_real_piston_mL"
+    ])
+    _csv_file.flush()
+    print(f"[CSV]  Archivo creado: {_csv_ruta}")
+
+
+def escribir_csv(t_ms, t_s, presion, v_calc, v_pot):
+    """Escribe una fila al CSV. Se llama desde el hilo serial por cada muestra válida."""
+    global contador_muestras
+
+    if not CSV_HABILITADO or _csv_writer is None:
+        return
+
+    _csv_writer.writerow([
+        t_ms, f"{t_s:.4f}",
+        f"{presion:.4f}",
+        f"{v_calc:.4f}",
+        f"{v_pot:.4f}"
+    ])
+
+    contador_muestras += 1
+    if contador_muestras % 50 == 0:   # Flush cada ~1 s (a 50 Hz) para no saturar disco
+        _csv_file.flush()
+
+
+def cerrar_csv():
+    """Cierra el archivo CSV de forma segura al salir del programa."""
+    if _csv_file and not _csv_file.closed:
+        _csv_file.flush()
+        _csv_file.close()
+        print(f"[CSV]  Archivo cerrado: {_csv_ruta}")
+
+
+# =============================================================================
+#  SECCIÓN 4: HILO DE LECTURA SERIAL (robusto, con reconexión)
+# =============================================================================
+
+def hilo_lectura_serial():
+    """
+    Hilo dedicado a la adquisición de datos.
+    """
+    if DRY_TEST_MODE:
+        print("[SIM]  DRY_TEST_MODE activo — señal senoidal interna, sin límite de tiempo.")
+        _modo_simulacion_interna()   # bucle infinito
+        return
+
+    tiempo_inicio_programa = time.perf_counter()
+
+    while True:
+        ser = None
+        try:
+            ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=SERIAL_TIMEOUT)
+            print(f"[HIL]  Puerto serial abierto: {SERIAL_PORT} @ {SERIAL_BAUD} baud")
+        except serial.SerialException as e:
+            print(f"[ERROR] No se pudo abrir {SERIAL_PORT}: {e}")
+            print(f"[INFO]  Reintentando en {RECONEXION_ESPERA_S:.0f} s...")
+            time.sleep(RECONEXION_ESPERA_S)
+            continue
+
+        try:
+            while True:
+                try:
+                    linea = ser.readline().decode("ascii", errors="replace").strip()
+                except Exception:
+                    continue
+
+                if not linea or linea.startswith("#"):
+                    continue
+
+                partes = linea.split(",")
+                if len(partes) != 4:
+                    continue
+
+                try:
+                    t_ms_val = int(float(partes[0]))
+                    presion  = float(partes[1])
+                    v_calc   = float(partes[2])
+                    v_pot    = float(partes[3])
+                except ValueError:
+                    continue
+
+                t_s_val = t_ms_val / 1000.0
+
+                with lock_datos:
+                    buf_t_s.append(t_s_val)
+                    buf_presion.append(presion)
+                    buf_v_calc.append(v_calc)
+                    buf_v_pot.append(v_pot)
+
+                escribir_csv(t_ms_val, t_s_val, presion, v_calc, v_pot)
+
+        except serial.SerialException as e:
+            print(f"[ERROR] Conexión perdida: {e}. Reconectando...")
+        finally:
+            if ser is not None and ser.is_open:
+                ser.close()
+
+
+def _modo_simulacion_interna():
+    """
+    Generador de señal senoidal interna — corre indefinidamente.
+    """
+    print("[SIM]  Iniciando señal senoidal interna (sin límite de tiempo)...")
+    t0 = time.perf_counter()
+    freq_hz = 15.0 / 60.0     # 15 BPM = 0.25 Hz
+
+    while True:
+        t = time.perf_counter() - t0
+
+        presion = 10.0 + 5.0 * np.sin(2 * np.pi * freq_hz * t) + np.random.normal(0, 0.25)
+
+        # 1. El volumen calculado actúa como la trayectoria de Referencia (Setpoint dinámico)
+        v_calc = 250.0 + 200.0 * (-np.cos(2 * np.pi * freq_hz * t))
+        v_calc = max(0.0, v_calc)
+
+        # 2. El potenciómetro simula el seguimiento real de la planta con un error dinámico y ruido
+        # Se añade un pequeño retraso de fase sutil y ruido para simular la inercia mecánica real
+        v_pot = 250.0 + 200.0 * (-np.cos(2 * np.pi * freq_hz * (t - 0.04))) + np.random.normal(0, 4.0)
+        v_pot = max(0.0, v_pot)
+
+        with lock_datos:
+            buf_t_s.append(t)
+            buf_presion.append(presion)
+            buf_v_calc.append(v_calc)
+            buf_v_pot.append(v_pot)
+
+        escribir_csv(int(t * 1000), t, presion, v_calc, v_pot)
+        time.sleep(0.02)
+
+
+# =============================================================================
+#  SECCIÓN 5: CÁLCULO DE RMSE EN VIVO
+# =============================================================================
+
+def calcular_rmse_actual():
+    """
+    Calcula el RMSE entre el Setpoint de Referencia y el Seguimiento Físico.
+    """
+    with lock_datos:
+        n = min(len(buf_v_calc), VENTANA_RMSE_MUESTRAS)
+        if n < 2:
+            return None
+        v_calc_arr = np.array(list(buf_v_calc)[-n:])
+        v_pot_arr  = np.array(list(buf_v_pot)[-n:])
+
+    return float(np.sqrt(np.mean((v_calc_arr - v_pot_arr) ** 2)))
+
+
+# =============================================================================
+#  SECCIÓN 6: VISUALIZACIÓN MATPLOTLIB DE ALTA VELOCIDAD
+# =============================================================================
+
+def configurar_figura():
+    if MODO_OSCURO:
+        plt.style.use("dark_background")
+        C = {
+            "titulo":     "#00E5FF",
+            "v_calc":     "#FF4081",   # rosa
+            "v_pot":      "#00E5FF",   # cian
+            "pv_loop":    "#B5E853",   # verde lima
+            "grid_alpha": 0.20,
+            "estado":     "#AAAAAA",
+        }
+    else:
+        plt.style.use("default")
+        C = {
+            "titulo":     "#1a237e",   # azul oscuro
+            "v_calc":     "#c62828",   # rojo oscuro  — Setpoint de Referencia
+            "v_pot":      "#1565c0",   # azul oscuro  — Seguimiento Real
+            "pv_loop":    "#2e7d32",   # verde oscuro — Lazo P-V
+            "grid_alpha": 0.35,
+            "estado":     "#333333",
+        }
+
+    fig, (ax_vol, ax_pv) = plt.subplots(1, 2, figsize=(14, 6))
+    fig.patch.set_facecolor("white" if not MODO_OSCURO else "#0d0d0d")
+    fig.suptitle("HIL — Simulador Pulmonar  |  Interfaz Clínica en Tiempo Real",
+                 fontsize=13, fontweight="bold", color=C["titulo"])
+
+    # ── GRÁFICA 1: Volumen vs Tiempo ──────────────────────────────────────────
+    ax_vol.set_facecolor("white" if not MODO_OSCURO else "#111111")
+    ax_vol.set_title("Curva Respiratoria (Volumen vs Tiempo)", fontsize=10)
+    ax_vol.set_xlabel("Tiempo [s]", fontsize=9)
+    ax_vol.set_ylabel("Volumen [mL]", fontsize=9)
+    ax_vol.set_ylim(*YLIM_VOLUMEN)
+    ax_vol.grid(True, alpha=C["grid_alpha"], linewidth=0.6)
+    ax_vol.spines[["top","right"]].set_visible(False)
+
+    # CORRECCIÓN DE EBER: Nombres explícitos de control (Setpoint de Referencia vs Seguimiento Real)
+    line_v_calc, = ax_vol.plot([], [], color=C["v_calc"], lw=1.8,
+                                label="Volumen de Referencia (Setpoint de Euler)")
+    line_v_pot,  = ax_vol.plot([], [], color=C["v_pot"],  lw=1.3, ls="--",
+                                label="Volumen Real del Émbolo (Seguimiento Calibrado A1)")
+    ax_vol.legend(loc="upper right", fontsize=7.5, framealpha=0.6)
+
+    # ── GRÁFICA 2: Lazo P-V ───────────────────────────────────────────────────
+    ax_pv.set_facecolor("white" if not MODO_OSCURO else "#111111")
+    ax_pv.set_title("Lazo de Histéresis Presión-Volumen (P-V Loop)", fontsize=10)
+    ax_pv.set_xlabel("Volumen Real [mL]", fontsize=9)
+    ax_pv.set_ylabel("Presión [cmH₂O]", fontsize=9)
+    ax_pv.set_xlim(*XLIM_PVLOOP)
+    ax_pv.set_ylim(*YLIM_PRESION)
+    ax_pv.grid(True, alpha=C["grid_alpha"], linewidth=0.6)
+    ax_pv.spines[["top","right"]].set_visible(False)
+
+    line_pv, = ax_pv.plot([], [], color=C["pv_loop"], lw=1.5,
+                           label="Lazo P-V Emulado")
+    ax_pv.legend(loc="upper right", fontsize=7.5, framealpha=0.6)
+
+    lines = {
+        "v_calc":  line_v_calc,
+        "v_pot":   line_v_pot,
+        "pv_loop": line_pv,
+        "_color_estado": C["estado"],
+    }
+
+    return fig, (ax_vol, ax_pv), lines
+
+
+def actualizar_frame(frame, axs, lines, texto_estado):
+    ax_vol, ax_pv = axs
+
+    with lock_datos:
+        n_total = len(buf_t_s)
+        if n_total < 2:
+            return ()
+
+        n_t = min(n_total, VENTANA_TIEMPO_MUESTRAS)
+        t_arr      = np.array(list(buf_t_s)[-n_t:])
+        v_calc_arr = np.array(list(buf_v_calc)[-n_t:])
+        v_pot_arr  = np.array(list(buf_v_pot)[-n_t:])
+
+        n_pv = min(n_total, VENTANA_PVLOOP_MUESTRAS)
+        v_pv_arr = np.array(list(buf_v_calc)[-n_pv:])
+        p_pv_arr = np.array(list(buf_presion)[-n_pv:])
+
+    lines["v_calc"].set_data(t_arr, v_calc_arr)
+    lines["v_pot"].set_data(t_arr, v_pot_arr)
+
+    t_max = t_arr[-1]
+    t_min = max(0.0, t_max - VENTANA_TIEMPO_MUESTRAS * 0.02)
+    ax_vol.set_xlim(t_min, t_max + 0.3)
+
+    lines["pv_loop"].set_data(v_pv_arr, p_pv_arr)
+
+    rmse = calcular_rmse_actual()
+    rmse_txt = f"{rmse:.2f} mL" if rmse is not None else "calculando..."
+
+    texto_estado.set_color(lines.get("_color_estado", "#333333"))
+    texto_estado.set_text(
+        f"Muestras: {n_total:>6}  |  "
+        f"V_ref (SP): {v_calc_arr[-1]:>6.1f} mL  |  "
+        f"V_real (A1): {v_pot_arr[-1]:>6.1f} mL  |  "
+        f"P: {p_pv_arr[-1]:>5.2f} cmH₂O  |  "
+        f"RMSE(V_ref,V_real): {rmse_txt}"
+    )
+
+    return (lines["v_calc"], lines["v_pot"], lines["pv_loop"], texto_estado)
+
+
+# =============================================================================
+#  SECCIÓN 7: PUNTO DE ENTRADA
+# =============================================================================
+
+def main():
+    print("=" * 70)
+    print("  HIL — SIMULADOR PULMONAR  |  Interfaz Clínica v1.0")
+    print("=" * 70)
+    print(f"  Puerto serial : {SERIAL_PORT} @ {SERIAL_BAUD} baud")
+    print(f"  DRY_TEST_MODE : {'SÍ — señal interna, sin límite' if DRY_TEST_MODE else 'NO — hardware real'}")
+    print(f"  CSV           : {'HABILITADO' if CSV_HABILITADO else 'DESHABILITADO'}")
+    print(f"  Ventana tiempo: {VENTANA_TIEMPO_MUESTRAS} muestras (~{VENTANA_TIEMPO_MUESTRAS*0.02:.1f} s)")
+    print(f"  Ventana P-V   : {VENTANA_PVLOOP_MUESTRAS} muestras (~{VENTANA_PVLOOP_MUESTRAS*0.02:.1f} s)")
+    print("=" * 70)
+
+    init_csv()
+
+    hilo = threading.Thread(target=hilo_lectura_serial,
+                            name="HIL-SerialReader", daemon=True)
+    hilo.start()
+    print("[HIL]  Hilo serial iniciado. Esperando datos del firmware...")
+
+    fig, axs, lines = configurar_figura()
+
+    texto_estado = fig.text(0.01, 0.01, "Esperando datos...",
+                            fontsize=8,
+                            color="#333333" if not MODO_OSCURO else "#AAAAAA",
+                            family="monospace")
+
+    ani = animation.FuncAnimation(
+        fig,
+        func=actualizar_frame,
+        fargs=(axs, lines, texto_estado),
+        interval=20,
+        blit=False,
+        cache_frame_data=False
+    )
+
+    print("[HIL]  Visualización activa. Cierra la ventana para detener.")
+    plt.show()
+
+    cerrar_csv()
+    print("[HIL]  Sistema detenido.")
+
+
+if __name__ == "__main__":
+    main()
