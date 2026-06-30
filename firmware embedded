@@ -1,0 +1,134 @@
+#include <AccelStepper.h>
+
+
+// DEFINICIÓN DE PINES (Hardware)
+
+#define PIN_POT_EJE    A1 // Feedback de posición real (Ground Truth)
+#define PIN_SENSOR_P   A2 // Transductor de presión MPS20N0040D
+#define PIN_STEP       5   
+#define PIN_DIR        4
+
+AccelStepper motor(1, PIN_STEP, PIN_DIR);
+
+// PARÁMETROS DEL GEMELO DIGITAL Y ALGORITMOS
+
+// 1. Parámetros del Filtro EMA (Atenuación de ruido térmico)
+const float ALPHA_EMA = 0.15; 
+float presionFiltrada = 0.0;
+
+// 2. Parámetros Clínicos para Método de Euler (Modelo R-C)
+float R_clinica = 5.0;  // Resistencia cmH2O/L/s
+float C_clinica = 50.0; // Complianza mL/cmH2O
+float PEEP = 5.0;       // Presión base cmH2O
+float volumenIdeal = 0.0; // V_k
+
+// 3. Constantes de Tiempo (Scheduler Bare-Metal)
+const unsigned long DT_MS = 20; // Delta t = 20 ms
+const float DT_SEC = 0.02;      // Para integración numérica
+unsigned long tiempoAnterior = 0;
+
+// 4. Lazo de Control PI Mecatrónico
+float Kp = 5.0; 
+float Ki = 2.5; 
+float errorIntegral = 0.0;
+const float MAX_VELOCIDAD = 2000.0; // Límite de saturación física (TB6600)
+const int ZONA_MUERTA = 8;
+
+void setup() {
+  Serial.begin(115200);
+  
+  // Configuración del actuador
+  motor.setMaxSpeed(MAX_VELOCIDAD);
+  motor.setAcceleration(5000); // Aceleración alta para seguimiento ágil
+  
+  // Inicialización del Filtro EMA
+  presionFiltrada = analogRead(PIN_SENSOR_P); 
+}
+
+
+// BUCLE PRINCIPAL (Planificador Cooperativo No Bloqueante)
+
+void loop() {
+  // TAREA 1: Ejecución asíncrona de alta frecuencia (stepperTask)
+  // Esto corre miles de veces por segundo, sin bloqueos.
+  motor.runSpeed(); 
+
+  // ROMBO DE DECISIÓN: ¿Han pasado 20 ms? (Control Determinístico)
+  unsigned long tiempoActual = millis();
+  if (tiempoActual - tiempoAnterior >= DT_MS) {
+    tiempoAnterior = tiempoActual;
+    
+    // Si pasaron 20ms, ejecutamos la rutina matemática crítica
+    controlLoop20ms(); 
+  }
+}
+
+
+// RUTINA DE TIEMPO REAL (Ejecutada estrictamente cada 20ms)
+
+void controlLoop20ms() {
+  
+  // 1. LECTURA SENSORIAL (ADC)
+  int presionCruda = analogRead(PIN_SENSOR_P);
+  int posicionReal = analogRead(PIN_POT_EJE);
+
+  // 2. ACONDICIONAMIENTO (Filtro EMA)
+  // Pf[k] = alpha * Pc[k] + (1 - alpha) * Pf[k-1]
+  // Requiere menos de 15 ciclos de reloj, ideal para 8-bits
+  presionFiltrada = (ALPHA_EMA * presionCruda) + ((1.0 - ALPHA_EMA) * presionFiltrada);
+
+  // Mapeo teórico de bits a cmH2O (Depende de tu calibración)
+  float presion_cmH2O = map(presionFiltrada, 0, 1023, 0, 40); 
+
+  // 3. INTEGRACIÓN NUMÉRICA (Método de Euler Explícito)
+  // EDO: dV/dt = (P_aw - (V/C) - PEEP) / R
+  float gradienteFlujo = (presion_cmH2O - (volumenIdeal / C_clinica) - PEEP) / R_clinica;
+  volumenIdeal = volumenIdeal + (gradienteFlujo * DT_SEC); // V_k+1
+
+  // 4. CONVERSIÓN CINEMÁTICA
+  // Mapear el volumen ideal (mL) a un setpoint físico (counts del ADC)
+  int setpointMotor = map(volumenIdeal, 0, 600, 0, 1023); 
+
+  // 5. LAZO DE CONTROL PI CON ANTI-WINDUP
+  float errorPosicion = setpointMotor - posicionReal;
+  float velocidadControl = 0.0;
+
+  if (abs(errorPosicion) > ZONA_MUERTA) {
+    // Acción Proporcional
+    float P_out = Kp * errorPosicion;
+    
+    // Acción Integral (Tentativa)
+    float I_tentativo = errorIntegral + (Ki * errorPosicion * DT_SEC);
+    
+    // Señal de control total
+    velocidadControl = P_out + I_tentativo;
+
+    // Lógica Anti-Windup (Integrator Clamping)
+    if (velocidadControl > MAX_VELOCIDAD) {
+      velocidadControl = MAX_VELOCIDAD; // Saturamos salida
+      // NO actualizamos el errorIntegral (Anti-Windup)
+    } 
+    else if (velocidadControl < -MAX_VELOCIDAD) {
+      velocidadControl = -MAX_VELOCIDAD; // Saturamos salida
+      // NO actualizamos el errorIntegral (Anti-Windup)
+    } 
+    else {
+      // Si no hay saturación física, el motor puede asimilar la energía:
+      errorIntegral = I_tentativo; 
+    }
+  } else {
+    // Si estamos en la zona muerta, purgamos la integral para evitar derivas
+    errorIntegral = 0.0;
+  }
+
+  // Actualizar la orden al motor (stepperTask se encarga de moverlo físicamente)
+  motor.setSpeed(velocidadControl);
+
+  // 6. TRANSMISIÓN DE TELEMETRÍA (Al hilo paralelo de Python)
+  // Formato CSV rápido: Setpoint, PosicionReal, PresionFiltrada
+  Serial.print(setpointMotor);
+  Serial.print(",");
+  Serial.print(posicionReal);
+  Serial.print(",");
+  Serial.println(presionFiltrada);
+}
